@@ -1,51 +1,85 @@
 'use strict';
 
-const { Client } = require('pg');
+require('dotenv').config();
+
+const { Client }      = require('pg');
 const { createClient } = require('redis');
-const { runScanner } = require('./scraper');
+const { runScanner }  = require('./scraper');
+
+const SCAN_INTERVAL_MS  = 5 * 60 * 1000; // 5 minutes
+const RETRY_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes when no accounts/users
 
 async function startSaaS() {
-  // 1. 接続設定（環境変数から読み込み）
-  const pgClient = new Client({ connectionString: process.env.DATABASE_URL });
+  const pgClient    = new Client({ connectionString: process.env.DATABASE_URL });
   const redisClient = createClient({ url: process.env.REDIS_URL });
+
+  redisClient.on('error', (err) => console.error('⚠️ Redis error:', err.message));
 
   try {
     await pgClient.connect();
     await redisClient.connect();
     console.log('✅ DB Connected (Postgres & Redis)');
+  } catch (err) {
+    console.error('💀 Failed to connect to DBs:', err.message);
+    process.exit(1); // Railway will auto-restart
+  }
 
-    while (true) {
-      console.log('🔄 Starting new scan round...');
+  // ── Main loop ─────────────────────────────────────────────────────────────
+  while (true) {
+    console.log(`\n🔄 [${new Date().toISOString()}] Starting scan round...`);
 
-      // 2. DBから巡回アカウントと通知先ユーザーを最新状態で取得
-      const { rows: accounts } = await pgClient.query("SELECT * FROM burner_accounts WHERE status = 'active' LIMIT 1");
-      const { rows: users } = await pgClient.query("SELECT * FROM users WHERE is_active = true");
+    try {
+      // Fetch active account and users fresh every round
+      const { rows: accounts } = await pgClient.query(
+        "SELECT * FROM burner_accounts WHERE status = 'active' ORDER BY last_used_at ASC NULLS FIRST LIMIT 5"
+      );
+      const { rows: users } = await pgClient.query(
+        'SELECT * FROM users WHERE is_active = true'
+      );
 
-      if (accounts.length === 0 || users.length === 0) {
-        console.log('⚠️ No active accounts or users found. Retrying in 5 mins...');
-        await new Promise(r => setTimeout(r, 300000));
+      if (accounts.length === 0) {
+        console.warn('⚠️ No active burner accounts. Waiting...');
+        await sleep(RETRY_INTERVAL_MS);
+        continue;
+      }
+      if (users.length === 0) {
+        console.warn('⚠️ No active users. Waiting...');
+        await sleep(RETRY_INTERVAL_MS);
         continue;
       }
 
-      // 3. スキャン実行（1つのアカウントで全ユーザー分をスキャン）
-      try {
-        await runScanner({
-          account: accounts[0],
-          users: users,
-          redis: redisClient,
-          pg: pgClient
-        });
-      } catch (scanError) {
-        console.error('❌ Scan Round Failed:', scanError.message);
+      // Try accounts in order until one succeeds
+      let scanSuccess = false;
+      for (const account of accounts) {
+        try {
+          await runScanner({ account, users, redis: redisClient, pg: pgClient });
+          // Mark account as used
+          await pgClient.query(
+            'UPDATE burner_accounts SET last_used_at = NOW() WHERE id = $1',
+            [account.id]
+          );
+          scanSuccess = true;
+          break; // Success — no need to try more accounts
+        } catch (scanErr) {
+          // runScanner already handles ban marking; just try next account
+          console.warn(`⚠️ Account ${account.email} failed, trying next...`);
+        }
       }
 
-      // スキャン間隔（例：5分おき）
-      await new Promise(r => setTimeout(r, 300000));
+      if (!scanSuccess) {
+        console.error('❌ All accounts failed this round. Will retry in 5 min.');
+      }
+    } catch (err) {
+      // DB query errors — transient, log and continue
+      console.error('❌ Loop error:', err.message);
     }
-  } catch (err) {
-    console.error('💀 Fatal Error:', err);
-    process.exit(1); // 致命的なエラー時はRailwayの自動再起動に任せる
+
+    await sleep(SCAN_INTERVAL_MS);
   }
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
 startSaaS();

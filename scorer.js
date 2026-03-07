@@ -1,83 +1,81 @@
 'use strict';
 
 /**
- * Score a job listing from the Upwork feed state.
+ * Score a job based on client quality signals.
  * Returns { risk: 0-100, flags: string[] }
+ * Higher risk = more suspicious.
  */
-function scoreJob(client) {
+function scoreJob(client = {}) {
   let risk = 0;
   const flags = [];
 
-  // Payment verification (paymentVerificationStatus === 2 means verified)
   if (client.paymentVerificationStatus !== 2) {
     risk += 25;
     flags.push('Payment not verified');
   }
 
-  // Spend history
   if (!client.totalSpent || client.totalSpent === 0) {
     risk += 15;
     flags.push('$0 spent');
   }
 
-  // Hire history
-  if (client.totalHires === 0) {
+  if (!client.totalHires || client.totalHires === 0) {
     risk += 10;
     flags.push('No hires');
   }
 
-  // No reviews despite having hires
   if (client.totalReviews === 0 && client.totalHires > 0) {
     risk += 10;
     flags.push('No reviews despite hires');
   }
 
-  // Low rating
   if (client.totalFeedback > 0 && client.totalFeedback < 3.5) {
     risk += 25;
-    flags.push(`Low rating: ${client.totalFeedback}`);
+    flags.push(`Low rating: ${client.totalFeedback.toFixed(1)}`);
   }
 
   return { risk: Math.min(risk, 100), flags };
 }
 
 /**
- * Build a clean payload object for a single job to be sent to the webhook.
+ * Build the notification payload for a single job.
  */
 function buildJobPayload(job) {
-  const { risk, flags } = scoreJob(job.client);
+  const client         = job.client || {};
+  const { risk, flags } = scoreJob(client);
 
   let budget = null;
-  if (job.hourlyBudget && (job.hourlyBudget.min || job.hourlyBudget.max)) {
-    budget = `$${job.hourlyBudget.min || 0}-$${job.hourlyBudget.max || 0}/hr`;
-  } else if (job.amount && job.amount.amount) {
+  if (job.hourlyBudget?.min || job.hourlyBudget?.max) {
+    budget = `$${job.hourlyBudget.min || 0}–$${job.hourlyBudget.max || '?'}/hr`;
+  } else if (job.amount?.amount) {
     budget = `$${job.amount.amount} fixed`;
   }
 
   const skills = (job.skills || [])
-    .map(s => s.prettyName || s.name)
+    .map((s) => s.prettyName || s.name)
     .filter(Boolean)
     .join(', ');
 
+  const desc = job.description || '';
+
   return {
-    title:       job.title,
+    title:       job.title || 'Untitled',
     url:         `https://www.upwork.com/jobs/${job.ciphertext}`,
-    description: (job.description || '').substring(0, 300) +
-                 (job.description && job.description.length > 300 ? '...' : ''),
+    description: desc.length > 300 ? desc.slice(0, 300) + '…' : desc,
     budget,
     skills,
-    posted_date: job.publishedOn || job.createdOn,
+    posted_date: job.publishedOn || job.createdOn || null,
     applicants:  job.proposalsTier || null,
     risk_score:  risk,
     risk_flags:  flags,
     client: {
-      country:          job.client.location?.country || 'Unknown',
-      total_hires:      job.client.totalHires || 0,
-      total_spent:      job.client.totalSpent || 0,
-      total_feedback:   job.client.totalFeedback || 0,
-      total_reviews:    job.client.totalReviews || 0,
-      payment_verified: job.client.paymentVerificationStatus === 2
-    }
+      country:          client.location?.country || 'Unknown',
+      total_hires:      client.totalHires      || 0,
+      total_spent:      client.totalSpent      || 0,
+      total_feedback:   client.totalFeedback   || 0,
+      total_reviews:    client.totalReviews    || 0,
+      payment_verified: client.paymentVerificationStatus === 2,
+    },
   };
 }
 

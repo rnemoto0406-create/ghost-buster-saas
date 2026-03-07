@@ -1,56 +1,142 @@
 'use strict';
 
-const { chromium } = require('playwright');
+const { chromium }     = require('playwright');
 const { pushToWebhook } = require('./webhook');
-const { buildJobPayload } = require('./scorer'); // ループの外に移動して効率化
+const { buildJobPayload } = require('./scorer');
 
-async function runScanner(config) {
-  const { account, users, redis, pg } = config;
-  const browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext();
+const JOB_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days per job key
+const TARGET_URL      = 'https://www.upwork.com/nx/find-work/most-recent';
+
+async function runScanner({ account, users, redis, pg }) {
+  // session_json can be stored as a string or parsed JSONB
+  const cookies = typeof account.session_json === 'string'
+    ? JSON.parse(account.session_json)
+    : account.session_json;
+
+  const browser = await chromium.launch({
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--single-process',        // Important for low-memory Railway containers
+      '--disable-extensions',
+    ],
+  });
+
+  const context = await browser.newContext({
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+      '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    locale: 'en-US',
+    timezoneId: 'America/New_York',
+  });
 
   try {
-    // DBから取得したクッキーをセット
-    await context.addCookies(account.session_json);
+    await context.addCookies(cookies);
     const page = await context.newPage();
-    
-    await page.goto('https://www.upwork.com/nx/find-work/most-recent');
 
-    // BAN検知（ログイン画面に戻されたらステータス更新）
-    if (page.url().includes('/login')) {
-      await pg.query("UPDATE burner_accounts SET status = 'banned' WHERE id = $1", [account.id]);
-      console.log(`🚫 Account ${account.email} is banned. Status updated in DB.`);
-      throw new Error(`Account ${account.email} might be banned.`);
+    // ── Navigate ────────────────────────────────────────────────────────────
+    const response = await page.goto(TARGET_URL, {
+      waitUntil: 'domcontentloaded',
+      timeout: 30_000,
+    });
+
+    const currentUrl = page.url();
+
+    // ── Ban / session expiry detection ──────────────────────────────────────
+    if (
+      currentUrl.includes('/login') ||
+      currentUrl.includes('/ab/account-security') ||
+      (response && response.status() === 403)
+    ) {
+      await markBanned(pg, account);
+      throw new Error(`BANNED: account ${account.email} redirected to ${currentUrl}`);
     }
 
-    // ページから案件データを取得
-    const jobs = await page.evaluate(() => window.__NUXT__?.state?.feedMostRecent?.jobs || []);
-    console.log(`👀 Scraped ${jobs.length} jobs.`);
+    // ── CAPTCHA detection ───────────────────────────────────────────────────
+    const isCaptcha = await page.evaluate(() => {
+      const title = document.title.toLowerCase();
+      return (
+        title.includes('captcha') ||
+        title.includes('blocked') ||
+        !!document.querySelector('iframe[src*="recaptcha"]') ||
+        !!document.querySelector('[data-sitekey]')
+      );
+    });
+
+    if (isCaptcha) {
+      console.warn(`🤖 CAPTCHA detected for ${account.email}. Skipping round.`);
+      throw new Error(`CAPTCHA: account ${account.email}`);
+    }
+
+    // ── Extract jobs from Nuxt state ─────────────────────────────────────────
+    const jobs = await page.evaluate(() => {
+      // Try primary Nuxt path
+      const nuxt = window.__NUXT__?.state;
+      if (nuxt) {
+        return (
+          nuxt.feedMostRecent?.jobs ||
+          nuxt['feed-most-recent']?.jobs ||
+          []
+        );
+      }
+      return [];
+    });
+
+    console.log(`👀 [${account.email}] Scraped ${jobs.length} jobs.`);
+    if (jobs.length === 0) {
+      console.warn('⚠️ No jobs found — Upwork may have changed their Nuxt state structure.');
+      return;
+    }
+
+    // ── Process jobs ─────────────────────────────────────────────────────────
+    let newCount   = 0;
+    let sentCount  = 0;
 
     for (const job of jobs) {
-      // Redisで重複チェック（SADDは新規追加なら1を返す）
-      const isNew = await redis.sAdd('seen_job_ids', job.ciphertext);
-      if (!isNew) continue;
+      if (!job.ciphertext) continue;
 
-      // 初めて見た案件なら、データが溜まりすぎないよう7日間の期限を設定
-      await redis.expire('seen_job_ids', 60 * 60 * 24 * 7);
+      // Per-job Redis key with 7-day TTL (memory-efficient, no global set bloat)
+      const redisKey = `seen:${job.ciphertext}`;
+      const isNew    = await redis.set(redisKey, '1', { NX: true, EX: JOB_TTL_SECONDS });
+      if (!isNew) continue; // Already seen
 
+      newCount++;
       const payload = buildJobPayload(job);
 
-      // 全ユーザーの条件と照合して配信
+      // Fan-out to each matching user
       for (const user of users) {
         if (payload.risk_score <= user.max_risk) {
-          console.log(`🎯 Match! Sending to User ${user.id}...`);
-          await pushToWebhook(user.webhook_url, [payload]);
+          const result = await pushToWebhook(user.webhook_url, [payload], {
+            totalScanned: jobs.length,
+          });
+          if (result.ok) {
+            sentCount++;
+            console.log(`🎯 Sent "${payload.title.slice(0, 40)}..." → User ${user.id}`);
+          } else {
+            console.warn(`⚠️ Webhook failed for User ${user.id}:`, result.status || result.error);
+          }
         }
       }
     }
-  } catch (error) {
-    console.error(`❌ Scraper Error: ${error.message}`);
-    throw error;
+
+    console.log(`✅ Round complete. New: ${newCount}, Sent: ${sentCount}`);
+  } catch (err) {
+    console.error(`❌ Scraper error [${account.email}]: ${err.message}`);
+    throw err; // Bubble up so index.js can try next account
   } finally {
     await browser.close();
   }
+}
+
+async function markBanned(pg, account) {
+  await pg.query(
+    "UPDATE burner_accounts SET status = 'banned' WHERE id = $1",
+    [account.id]
+  );
+  console.warn(`🚫 Account ${account.email} marked as banned in DB.`);
 }
 
 module.exports = { runScanner };
